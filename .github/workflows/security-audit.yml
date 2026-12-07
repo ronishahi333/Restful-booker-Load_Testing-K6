@@ -1,0 +1,53 @@
+name: Security Audit
+on:
+  schedule:
+    - cron: '0 3 * * 1'  
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  security-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0              
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Claude Code and openpyxl
+        run: |
+          npm install -g @anthropic-ai/claude-code
+          pip install openpyxl
+
+      - name: Run audit, build Excel, create issues
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          claude -p "You are running unattended in GitHub Actions; nobody can answer questions.
+          1. Use the security-auditor agent to find the vulnerabilities of this repo. Never contact live environments and never write real secret values (mask them).
+          2. Invoke the excel-formatter skill to turn the audit result into the Excel document in security-docs/.
+          3. Invoke the to-tickets skill to publish every GitHub issue per finding in the Excel Findings sheet, using gh. The issue format should be same as of excel sheet but only for the acceptance criteria use checkbox instead of bullet points. Title each issue as [Security] <Title> using the Title column of the Excel sheet; do not put the Audit ID in the issue title or body, because Audit IDs are renumbered on every run. Skip the step that asks the user to approve. Before creating each issue, read the open issues labelled security (title and body) and skip the finding only if one of them describes the same vulnerability: the same root cause at the same Location. Do not decide by title alone; if a title matches but the vulnerability is different, still create the issue." \
+            --allowedTools "Agent,Task,Skill,Read,Grep,Glob,Write,Edit,Bash" \
+            --max-turns 300
+
+      - name: Upload Excel report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-audit-report
+          path: security-docs/*.xlsx
+          if-no-files-found: warn
+          retention-days: 90
