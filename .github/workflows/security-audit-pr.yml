@@ -1,0 +1,190 @@
+name: Security Audit (PR changes)
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: pr-audit-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  pr-audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: List changed files
+        id: changed
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git diff --name-only --diff-filter=ACMR "origin/$BASE_REF...HEAD" > changed-files.txt
+          echo "Changed files:"
+          cat changed-files.txt
+          if [ -s changed-files.txt ]; then
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.changed.outputs.has_changes == 'true'
+        with:
+          node-version: '20'
+
+      - name: Install Claude Code
+        if: steps.changed.outputs.has_changes == 'true'
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Audit changed files
+        if: steps.changed.outputs.has_changes == 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          # The prompt goes in a quoted heredoc so backticks and quotes in the issue
+          # format are literal text and never reach the shell.
+          cat > audit-prompt.txt <<'PROMPT'
+          You are running unattended in GitHub Actions; nobody can answer questions.
+          Use the security-auditor agent to audit ONLY the files listed in changed-files.txt.
+          You may open other files to understand how the changed code is used, but report
+          only problems in the changed files.
+          Never contact live environments, never write real secret values (mask them) and
+          never invent a host, URL or credential for reproduction steps.
+
+          Read .claude/skills/excel-formatter/SKILL.md first. Its Findings columns are the
+          fields of a finding, its "Writing the content" rules say how to fill them, and its
+          allowed values constrain Priority, Severity and Change Risk.
+
+          Write the result to pr-findings.json: a JSON array and nothing else, no prose and
+          no code fences, exactly [] if there are no findings. One object per finding:
+
+          One section per heading, in that order, each filled per the skill's rules. Write
+          the acceptance criteria as "- [ ] " checkboxes, one per line. Leave a heading out
+          entirely rather than filling it with filler.
+          Do not add a title heading, a "Part of" line or an audit-key comment: those are
+          added for you. Do not create issues and do not run gh.
+          PROMPT
+
+          claude -p "$(cat audit-prompt.txt)" \
+            --allowedTools "Agent,Task,Read,Grep,Glob,Write" \
+            --max-turns 100
+
+      - name: File an issue per finding
+        if: steps.changed.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          MARKER='<!-- pr-security-audit -->'
+
+          if ! jq -e 'type == "array"' pr-findings.json >/dev/null 2>&1; then
+            echo "::error::The audit did not produce a valid pr-findings.json array."
+            exit 1
+          fi
+
+          if [ "$(jq length pr-findings.json)" -eq 0 ]; then
+            { printf '%s\n\n### Security audit\n\n' "$MARKER"
+              echo 'No security issues found in the changed files. This PR is ready to merge.'
+            } > pr-comment.md
+            exit 0
+          fi
+
+          gh label create security --color B60205 --description "Security audit finding" 2>/dev/null || true
+          gh label create ready-for-agent --color 0E8A16 --description "Fully specified, ready for an AFK agent" 2>/dev/null || true
+
+          gh issue list --label security --state all --limit 500 --json number,body > existing.json
+
+          jq -r '.[] | [.severity // "Unspecified", .file // "", .vulnClass // "", .title // "Untitled finding"] | map(tostring | gsub("[\\n\\t]"; " ")) | join("\u001f")' pr-findings.json > meta.txt
+
+          : > items.md
+          i=0
+          while IFS=$'\037' read -r severity file class title; do
+            jq -r --argjson i "$i" '.[$i].body // ""' pr-findings.json > body.md
+            i=$((i + 1))
+
+            if [ ! -s body.md ]; then
+              echo "::warning::Finding $i has no body; skipped."
+              continue
+            fi
+
+            key=$(printf '%s|%s' "$file" "${class:-$title}" | tr -d '<>')
+            {
+              printf '<!-- audit-key: %s -->\n' "$key"
+              printf 'Part of #%s\n\n' "$PR_NUMBER"
+              cat body.md
+            } > issue-body.md
+
+            number=$(jq -r --arg k "<!-- audit-key: $key -->" \
+              '[.[] | select(.body != null and (.body | contains($k)))][0].number // empty' existing.json)
+
+            if [ -z "$number" ]; then
+              url=$(gh issue create --title "[Security] $title" --body-file issue-body.md \
+                --label security --label ready-for-agent </dev/null)
+              printf -- '- **%s** - %s - #%s\n' "$severity" "$title" "${url##*/}" >> items.md
+            elif [ "$(jq -r --argjson n "$number" '[.[] | select(.number == $n)][0].body // ""' existing.json | tr -d '\r')" = "$(cat issue-body.md)" ]; then
+              printf -- '- **%s** - %s - already filed as #%s\n' "$severity" "$title" "$number" >> items.md
+            else
+              { printf 'The audit of %s found this again, with different details:\n\n---\n\n' "$PR_URL"
+                sed '1d' issue-body.md; } > update.md
+              gh issue comment "$number" --body-file update.md </dev/null
+              printf -- '- **%s** - %s - new details added to #%s\n' "$severity" "$title" "$number" >> items.md
+            fi
+          done < meta.txt
+
+          { printf '%s\n\n### Security audit\n\n' "$MARKER"
+            echo 'These issues are tracked in the Issues tab. Address or triage them before merging.'
+            echo
+            cat items.md
+          } > pr-comment.md
+
+      - name: Comment the result on the PR
+        if: always() && steps.changed.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          MARKER='<!-- pr-security-audit -->'
+
+          if [ ! -s pr-comment.md ]; then
+            { printf '%s\n\n### Security audit\n\n' "$MARKER"
+              echo 'The audit did not finish, so the changed files were not reviewed. See the workflow run.'
+            } > pr-comment.md
+          fi
+          
+          gh api "repos/$GH_REPO/issues/$PR_NUMBER/comments" --paginate > comments.json
+          id=$(jq -r --arg m "$MARKER" \
+            '[.[] | select(.body != null and (.body | contains($m)))][0].id // empty' comments.json)
+
+          if [ -n "$id" ]; then
+            jq -n --rawfile b pr-comment.md '{body: $b}' > payload.json
+            gh api --method PATCH "repos/$GH_REPO/issues/comments/$id" --input payload.json >/dev/null
+          else
+            gh pr comment "$PR_NUMBER" --body-file pr-comment.md
+          fi
+
+          cat pr-comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload findings
+        if: always() && steps.changed.outputs.has_changes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-security-findings
+          path: pr-findings.json
+          if-no-files-found: warn
+          retention-days: 30
